@@ -15,6 +15,14 @@ from typing import List, Optional, Sequence
 from tools.export_llm_dataset import export_dataset, normalize_dataset, parse_platforms
 
 
+PLATFORM_CDP_PORT_OFFSETS = {
+    "xhs": 0,
+    "dy": 1,
+    "ks": 2,
+    "wb": 3,
+}
+
+
 if sys.stdout and hasattr(sys.stdout, "buffer"):
     if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
@@ -27,7 +35,12 @@ def _bool_text(value: bool) -> str:
     return "true" if value else "false"
 
 
+def platform_cdp_debug_port(base_port: int, platform: str) -> int:
+    return base_port + PLATFORM_CDP_PORT_OFFSETS.get(platform, 0)
+
+
 def build_crawl_command(args: argparse.Namespace, platform: str) -> List[str]:
+    cdp_debug_port = platform_cdp_debug_port(args.cdp_debug_port, platform)
     command = [
         sys.executable,
         "main.py",
@@ -49,6 +62,8 @@ def build_crawl_command(args: argparse.Namespace, platform: str) -> List[str]:
         _bool_text(args.headless),
         "--enable_cdp_mode",
         _bool_text(args.enable_cdp_mode),
+        "--cdp_debug_port",
+        str(cdp_debug_port),
         "--max_notes_count",
         str(args.max_notes_count),
         "--max_comments_count_singlenotes",
@@ -156,6 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--get-sub-comment", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--enable-cdp-mode", action=argparse.BooleanOptionalAction, default=False, help="Use local Chrome/Edge through CDP.")
+    parser.add_argument("--cdp-debug-port", type=int, default=9222, help="Base CDP port. Each platform gets a deterministic offset.")
     parser.add_argument("--export", action="store_true", help="Export a unified LLM dataset after all crawlers finish.")
     parser.add_argument("--dataset-name", default="", help="Export file prefix when --export is set.")
     parser.add_argument("--export-keyword", default="", help="Exact source_keyword filter for export. Defaults to first keyword.")

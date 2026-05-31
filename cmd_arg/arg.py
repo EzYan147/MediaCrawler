@@ -218,6 +218,14 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
                 show_default=True,
             ),
         ] = str(config.ENABLE_CDP_MODE),
+        cdp_debug_port: Annotated[
+            int,
+            typer.Option(
+                "--cdp_debug_port",
+                help="CDP debug port used when CDP mode is enabled",
+                rich_help_panel="Runtime Configuration",
+            ),
+        ] = config.CDP_DEBUG_PORT,
         save_data_option: Annotated[
             SaveDataOptionEnum,
             typer.Option(
@@ -342,6 +350,7 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         config.HEADLESS = enable_headless
         config.CDP_HEADLESS = enable_headless
         config.ENABLE_CDP_MODE = enable_cdp_mode_value
+        config.CDP_DEBUG_PORT = cdp_debug_port
         config.SAVE_DATA_OPTION = save_data_option.value
         config.COOKIES = cookies
         config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = max_comments_count_singlenotes
@@ -387,6 +396,7 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
             get_sub_comment=config.ENABLE_GET_SUB_COMMENTS,
             headless=config.HEADLESS,
             enable_cdp_mode=config.ENABLE_CDP_MODE,
+            cdp_debug_port=config.CDP_DEBUG_PORT,
             save_data_option=config.SAVE_DATA_OPTION,
             init_db=init_db_value,
             cookies=config.COOKIES,

@@ -20,6 +20,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+
 
 if sys.stdout and hasattr(sys.stdout, "buffer"):
     if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -30,6 +33,13 @@ if sys.stderr and hasattr(sys.stderr, "buffer"):
 
 
 SUPPORTED_PLATFORMS = ("xhs", "dy", "ks", "wb")
+
+PLATFORM_DIR_ALIASES: Dict[str, Sequence[str]] = {
+    "xhs": ("xhs",),
+    "dy": ("dy", "douyin"),
+    "ks": ("ks", "kuaishou"),
+    "wb": ("wb", "weibo"),
+}
 
 
 @dataclass(frozen=True)
@@ -176,15 +186,12 @@ def _iter_data_files(
     crawler_type: str,
     date: Optional[str],
 ) -> Iterable[Path]:
-    base = input_dir / platform
-    if not base.exists():
-        return []
-
     patterns: List[str] = []
     crawler_prefix = "*" if crawler_type == "all" else crawler_type
     date_part = date if date else "*"
     for ext in ("jsonl", "json", "csv"):
-        patterns.append(f"{platform}/{ext}/{crawler_prefix}_{item_type}_{date_part}.{ext}")
+        for platform_dir in PLATFORM_DIR_ALIASES.get(platform, (platform,)):
+            patterns.append(f"{platform_dir}/{ext}/{crawler_prefix}_{item_type}_{date_part}.{ext}")
 
     files: List[Path] = []
     for pattern in patterns:
@@ -360,6 +367,7 @@ def normalize_dataset(
         content_index = build_content_index(platform, contents)
         platform_counts = Counter()
 
+        platform_record_ids = set()
         for comment in comments:
             content_id = _normalize_id(_first_value(comment, PLATFORM_SPECS[platform].comment_content_id_fields))
             normalized = normalize_comment(platform, comment, content_index.get(content_id))
@@ -369,8 +377,10 @@ def normalize_dataset(
                 continue
 
             records_by_id[normalized["record_id"]] = normalized
-            platform_counts["comments"] += 1
-            platform_counts[f"level_{normalized['comment_level']}"] += 1
+            if normalized["record_id"] not in platform_record_ids:
+                platform_record_ids.add(normalized["record_id"])
+                platform_counts["comments"] += 1
+                platform_counts[f"level_{normalized['comment_level']}"] += 1
 
         manifest["source_files"].extend(source_files)
         manifest["platforms"][platform] = {
@@ -473,6 +483,122 @@ def write_txt_chunks(
     return chunk_paths
 
 
+def write_txt_file(records: Sequence[Dict[str, Any]], path: Path, dataset_name: str) -> None:
+    header = (
+        f"Dataset: {dataset_name}\n"
+        "说明: 每段是一条已归一化评论，包含平台、关键词、原帖上下文、评论层级和父评论ID。\n\n"
+    )
+    body = "\n---\n".join(_record_to_upload_text(record) for record in records)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(header + body, encoding="utf-8")
+
+
+def _safe_sheet_value(value: Any) -> Any:
+    if value is None:
+        return ""
+    text = str(value)
+    return text[:32000] if len(text) > 32000 else text
+
+
+def write_xlsx(
+    records: Sequence[Dict[str, Any]],
+    manifest: Dict[str, Any],
+    path: Path,
+    completeness_report: Optional[Dict[str, Any]] = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workbook = Workbook()
+    overview = workbook.active
+    overview.title = "总览"
+
+    title_fill = PatternFill("solid", fgColor="17324D")
+    header_fill = PatternFill("solid", fgColor="D9EAF7")
+    white_font = Font(color="FFFFFF", bold=True)
+    bold_font = Font(bold=True)
+
+    overview["A1"] = "四平台评论采集导出总览"
+    overview["A1"].fill = title_fill
+    overview["A1"].font = white_font
+    overview["A2"] = "生成时间"
+    overview["B2"] = manifest.get("created_at", "")
+    overview["A3"] = "评论总数"
+    overview["B3"] = manifest.get("total_comments", 0)
+    overview["A4"] = "一级评论"
+    overview["B4"] = manifest.get("total_level_1_comments", 0)
+    overview["A5"] = "二级评论"
+    overview["B5"] = manifest.get("total_level_2_comments", 0)
+    overview.column_dimensions["A"].width = 18
+    overview.column_dimensions["B"].width = 28
+
+    platform_sheet = workbook.create_sheet("平台统计")
+    platform_sheet.append(["平台", "内容数", "评论原始数", "导出评论数", "一级评论", "二级评论"])
+    for cell in platform_sheet[1]:
+        cell.fill = header_fill
+        cell.font = bold_font
+    for platform, stats in manifest.get("platforms", {}).items():
+        platform_sheet.append([
+            platform,
+            stats.get("content_records", 0),
+            stats.get("comment_records", 0),
+            stats.get("exported_comments", 0),
+            stats.get("level_1_comments", 0),
+            stats.get("level_2_comments", 0),
+        ])
+
+    comments_sheet = workbook.create_sheet("评论明细")
+    comments_sheet.append(OUTPUT_FIELDS)
+    for cell in comments_sheet[1]:
+        cell.fill = header_fill
+        cell.font = bold_font
+        cell.alignment = Alignment(wrap_text=True, vertical="top")
+    for record in records:
+        comments_sheet.append([_safe_sheet_value(record.get(field, "")) for field in OUTPUT_FIELDS])
+    comments_sheet.freeze_panes = "A2"
+
+    completeness = completeness_report or {}
+    completeness_sheet = workbook.create_sheet("完整性报告")
+    completeness_sheet.append([
+        "平台",
+        "内容ID",
+        "标题",
+        "声明评论数",
+        "已抓评论数",
+        "一级评论",
+        "二级评论",
+        "状态",
+        "缺口",
+    ])
+    for cell in completeness_sheet[1]:
+        cell.fill = header_fill
+        cell.font = bold_font
+    for post in completeness.get("posts", []):
+        completeness_sheet.append([
+            post.get("platform", ""),
+            post.get("content_id", ""),
+            _safe_sheet_value(post.get("content_title", "")),
+            post.get("declared_comment_count", ""),
+            post.get("saved_total_comments", 0),
+            post.get("saved_level_1_comments", 0),
+            post.get("saved_level_2_comments", 0),
+            post.get("status", ""),
+            post.get("comment_gap", ""),
+        ])
+
+    for sheet in workbook.worksheets:
+        for column_cells in sheet.columns:
+            column_letter = column_cells[0].column_letter
+            max_width = min(
+                60,
+                max(len(str(cell.value or "")) for cell in column_cells[:200]) + 2,
+            )
+            sheet.column_dimensions[column_letter].width = max(10, max_width)
+        for row in sheet.iter_rows():
+            for cell in row:
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+
+    workbook.save(path)
+
+
 def export_dataset(
     records: Sequence[Dict[str, Any]],
     manifest: Dict[str, Any],
@@ -480,15 +606,25 @@ def export_dataset(
     dataset_name: str,
     max_chars: int = 120_000,
     records_per_chunk: int = 200,
+    *,
+    write_excel: bool = False,
+    write_single_txt: bool = False,
+    completeness_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = output_dir / f"{dataset_name}_comments.jsonl"
     csv_path = output_dir / f"{dataset_name}_comments.csv"
     manifest_path = output_dir / f"{dataset_name}_manifest.json"
+    xlsx_path = output_dir / f"{dataset_name}_comments.xlsx"
+    single_txt_path = output_dir / f"{dataset_name}_comments_for_llm.txt"
 
     write_jsonl(records, jsonl_path)
     write_csv(records, csv_path)
     chunk_paths = write_txt_chunks(records, output_dir, dataset_name, max_chars, records_per_chunk)
+    if write_single_txt:
+        write_txt_file(records, single_txt_path, dataset_name)
+    if write_excel:
+        write_xlsx(records, manifest, xlsx_path, completeness_report=completeness_report)
 
     manifest = dict(manifest)
     manifest["outputs"] = {
@@ -496,13 +632,22 @@ def export_dataset(
         "csv": str(csv_path),
         "txt_chunks": chunk_paths,
     }
+    if write_single_txt:
+        manifest["outputs"]["single_txt"] = str(single_txt_path)
+    if write_excel:
+        manifest["outputs"]["xlsx"] = str(xlsx_path)
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {
+    outputs = {
         "jsonl": str(jsonl_path),
         "csv": str(csv_path),
         "manifest": str(manifest_path),
         "txt_chunks": ",".join(chunk_paths),
     }
+    if write_single_txt:
+        outputs["single_txt"] = str(single_txt_path)
+    if write_excel:
+        outputs["xlsx"] = str(xlsx_path)
+    return outputs
 
 
 def parse_platforms(value: str) -> List[str]:
@@ -524,6 +669,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keyword", default=None, help="Optional exact source_keyword filter, e.g. 重庆东站.")
     parser.add_argument("--max-chars-per-chunk", type=int, default=120_000, help="Approximate max characters per TXT upload chunk.")
     parser.add_argument("--records-per-chunk", type=int, default=200, help="Max records per TXT upload chunk.")
+    parser.add_argument("--excel", action="store_true", help="Also write an Excel workbook.")
+    parser.add_argument("--single-txt", action="store_true", help="Also write one complete TXT upload file.")
     return parser
 
 
@@ -551,6 +698,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dataset_name=dataset_name,
         max_chars=args.max_chars_per_chunk,
         records_per_chunk=args.records_per_chunk,
+        write_excel=args.excel,
+        write_single_txt=args.single_txt,
     )
 
     counts_by_platform = defaultdict(int)
@@ -564,6 +713,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"Manifest: {outputs['manifest']}")
     if outputs["txt_chunks"]:
         print(f"TXT chunks: {outputs['txt_chunks']}")
+    if outputs.get("single_txt"):
+        print(f"Single TXT: {outputs['single_txt']}")
+    if outputs.get("xlsx"):
+        print(f"Excel: {outputs['xlsx']}")
     return 0
 
 

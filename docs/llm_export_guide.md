@@ -4,6 +4,34 @@
 
 ## 推荐采集命令
 
+推荐使用站点任务入口。它会为一次采集创建独立 `run_id`，四个平台原始数据独立存储，并支持状态查看、不中断快照和统一导出。
+
+```powershell
+uv run python -m tools.station_crawl run --station "重庆东站" --platforms xhs,dy,ks,wb --parallel 4
+```
+
+`--parallel 4` 会同时启动四个平台；CDP 模式下会为四个平台分配独立调试端口，避免都抢占 `9222`。
+
+查看任务状态，观察某个平台是否还在写评论：
+
+```powershell
+uv run python -m tools.station_crawl status --run-id 重庆东站_20260529_131631 --watch-seconds 60
+```
+
+不中断抓取，复制当前快照：
+
+```powershell
+uv run python -m tools.station_crawl snapshot --run-id 重庆东站_20260529_131631
+```
+
+从当前数据生成 JSONL、CSV、Excel、LLM TXT 和完整性报告：
+
+```powershell
+uv run python -m tools.station_crawl export --run-id 重庆东站_20260529_131631
+```
+
+默认只使用输入站名作为检索词，不做“空旷、人少、浪费”等关键词扩展；遇到登录、验证码、风控等异常时记录状态，不做验证码绕过或封控规避。
+
 最省事的方式是一条命令同时启动四个平台，采集结束后自动导出统一文件：
 
 ```powershell
