@@ -222,6 +222,8 @@ class CrawlerManager:
         if config.start_page != 1:
             cmd.extend(["--start", str(config.start_page)])
 
+        cmd.extend(["--max_notes_count", str(config.max_notes_count)])
+        cmd.extend(["--max_comments_count_singlenotes", str(config.max_comments_count_singlenotes)])
         cmd.extend(["--get_comment", "true" if config.enable_comments else "false"])
         cmd.extend(["--get_sub_comment", "true" if config.enable_sub_comments else "false"])
 
@@ -229,6 +231,7 @@ class CrawlerManager:
             cmd.extend(["--cookies", config.cookies])
 
         cmd.extend(["--headless", "true" if config.headless else "false"])
+        cmd.extend(["--enable_cdp_mode", "true" if config.enable_cdp_mode else "false"])
 
         return cmd
 

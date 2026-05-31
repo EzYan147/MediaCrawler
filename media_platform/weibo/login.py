@@ -25,7 +25,6 @@
 
 import asyncio
 import functools
-import sys
 from typing import Optional
 
 from playwright.async_api import BrowserContext, Page
@@ -51,6 +50,7 @@ class WeiboLogin(AbstractLogin):
         self.login_phone = login_phone
         self.cookie_str = cookie_str
         self.weibo_sso_login_url = "https://passport.weibo.com/sso/signin?entry=miniblog&source=miniblog"
+        self.weibo_mobile_url = "https://m.weibo.cn"
 
     async def begin(self):
         """Start login weibo"""
@@ -67,7 +67,7 @@ class WeiboLogin(AbstractLogin):
 
 
     @retry(stop=stop_after_attempt(600), wait=wait_fixed(1), retry=retry_if_result(lambda value: value is False))
-    async def check_login_state(self, no_logged_in_session: str) -> bool:
+    async def check_login_state(self, no_logged_in_session: Optional[str]) -> bool:
         """
             Check if the current login status is successful and return True otherwise return False
             retry decorator will retry 20 times if the return value is False, and the retry interval is 1 second
@@ -86,6 +86,7 @@ class WeiboLogin(AbstractLogin):
         """login weibo website and keep webdriver login state"""
         utils.logger.info("[WeiboLogin.login_by_qrcode] Begin login weibo by qrcode ...")
         await self.context_page.goto(self.weibo_sso_login_url)
+        no_logged_in_session = await self._get_no_logged_in_session()
         # find login qrcode
         qrcode_img_selector = "xpath=//img[@class='w-full h-full']"
         base64_qrcode_img = await utils.find_login_qrcode(
@@ -93,25 +94,27 @@ class WeiboLogin(AbstractLogin):
             selector=qrcode_img_selector
         )
         if not base64_qrcode_img:
-            utils.logger.info("[WeiboLogin.login_by_qrcode] login failed , have not found qrcode please check ....")
-            sys.exit()
+            utils.logger.info(
+                "[WeiboLogin.login_by_qrcode] QR code was not found. "
+                "Keep the browser open and complete Weibo login manually with account/password."
+            )
+            await self.wait_for_manual_login(no_logged_in_session)
+            return
 
-        # show login qrcode
         partial_show_qrcode = functools.partial(utils.show_qrcode, base64_qrcode_img)
         asyncio.get_running_loop().run_in_executor(executor=None, func=partial_show_qrcode)
 
-        utils.logger.info(f"[WeiboLogin.login_by_qrcode] Waiting for scan code login, remaining time is 20s")
-
-        # get not logged session
-        current_cookie = await self.browser_context.cookies()
-        _, cookie_dict = utils.convert_cookies(current_cookie)
-        no_logged_in_session = cookie_dict.get("WBPSESS")
+        utils.logger.info("[WeiboLogin.login_by_qrcode] Waiting for scan code login, remaining time is 600s")
 
         try:
             await self.check_login_state(no_logged_in_session)
         except RetryError:
-            utils.logger.info("[WeiboLogin.login_by_qrcode] Login weibo failed by qrcode login method ...")
-            sys.exit()
+            utils.logger.info(
+                "[WeiboLogin.login_by_qrcode] QR login timed out. "
+                "Switching to manual account/password login wait mode."
+            )
+            await self.wait_for_manual_login(no_logged_in_session)
+            return
 
         wait_redirect_seconds = 5
         utils.logger.info(
@@ -119,7 +122,32 @@ class WeiboLogin(AbstractLogin):
         await asyncio.sleep(wait_redirect_seconds)
 
     async def login_by_mobile(self):
-        pass
+        utils.logger.info("[WeiboLogin.login_by_mobile] Begin manual weibo login ...")
+        await self.context_page.goto(self.weibo_sso_login_url)
+        no_logged_in_session = await self._get_no_logged_in_session()
+        await self.wait_for_manual_login(no_logged_in_session)
+
+    async def _get_no_logged_in_session(self) -> Optional[str]:
+        current_cookie = await self.browser_context.cookies()
+        _, cookie_dict = utils.convert_cookies(current_cookie)
+        return cookie_dict.get("WBPSESS")
+
+    async def wait_for_manual_login(self, no_logged_in_session: Optional[str]):
+        utils.logger.info(
+            "[WeiboLogin.wait_for_manual_login] Please finish Weibo login in the opened browser. "
+            "Account/password login is supported. Waiting up to 600s ..."
+        )
+        try:
+            await self.check_login_state(no_logged_in_session)
+        except RetryError as exc:
+            raise RuntimeError(
+                "[WeiboLogin.wait_for_manual_login] Manual Weibo login timed out. "
+                "Please rerun after completing login or use --lt cookie."
+            ) from exc
+
+        await self.context_page.goto(self.weibo_mobile_url)
+        await asyncio.sleep(5)
+        utils.logger.info("[WeiboLogin.wait_for_manual_login] Manual Weibo login detected successfully.")
 
     async def login_by_cookies(self):
         utils.logger.info("[WeiboLogin.login_by_qrcode] Begin login weibo by cookie ...")

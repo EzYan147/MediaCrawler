@@ -20,6 +20,7 @@
 import asyncio
 import os
 import random
+import urllib.parse
 from asyncio import Task
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -38,7 +39,7 @@ from store import douyin as douyin_store
 from tools import utils
 from tools.cdp_browser import CDPBrowserManager
 from tools.checkpoint_manager import checkpoint_manager
-from var import crawler_type_var, source_keyword_var
+from var import crawler_type_var, request_keyword_var, source_keyword_var
 
 from .client import DouYinClient
 from .exception import DataFetchError
@@ -117,16 +118,22 @@ class DouYinCrawler(AbstractCrawler):
 
     async def search(self) -> None:
         utils.logger.info("[DouYinCrawler.search] Begin search douyin keywords")
-        dy_limit_count = 10  # douyin limit page fixed value
+        dy_limit_count = 15  # keep this aligned with DouYinClient.search_info_by_keyword count
         if config.CRAWLER_MAX_NOTES_COUNT < dy_limit_count:
             config.CRAWLER_MAX_NOTES_COUNT = dy_limit_count
         start_page = config.START_PAGE  # start page number
         for keyword in config.KEYWORDS.split(","):
+            keyword = keyword.strip()
+            if not keyword:
+                continue
             source_keyword_var.set(keyword)
+            request_keyword_var.set(keyword)
             utils.logger.info(f"[DouYinCrawler.search] Current keyword: {keyword}")
             aweme_list: List[str] = []
             page = 0
             dy_search_id = ""
+
+            await self.warm_search_context(keyword)
             
             # --- Load checkpoint ---
             checkpoint_page = await checkpoint_manager.get_max_page("douyin", keyword)
@@ -147,7 +154,10 @@ class DouYinCrawler(AbstractCrawler):
                         search_id=dy_search_id,
                     )
                     if posts_res.get("data") is None or posts_res.get("data") == []:
-                        utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page} is empty,{posts_res.get('data')}`")
+                        utils.logger.info(
+                            f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page} is empty,"
+                            f"response_summary:{self.summarize_search_response(posts_res)}"
+                        )
                         break
                 except DataFetchError:
                     utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed")
@@ -196,6 +206,38 @@ class DouYinCrawler(AbstractCrawler):
                 await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
                 utils.logger.info(f"[DouYinCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
             utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
+
+    async def warm_search_context(self, keyword: str) -> None:
+        """Open the real search page first so Douyin can refresh cookies/tokens for this keyword."""
+        search_url = f"https://www.douyin.com/search/{urllib.parse.quote(keyword)}?type=general"
+        try:
+            utils.logger.info(f"[DouYinCrawler.search] Warm up douyin search page: {search_url}")
+            await self.context_page.goto(search_url, wait_until="domcontentloaded", timeout=30 * 1000)
+            await asyncio.sleep(random.uniform(2, 4))
+            await self.dy_client.update_cookies(browser_context=self.browser_context)
+        except Exception as e:
+            utils.logger.warning(f"[DouYinCrawler.search] warm search page failed, continue with API search: {e}")
+
+    @staticmethod
+    def summarize_search_response(posts_res: Dict) -> Dict:
+        """Keep empty-result logs readable while preserving enough signal for troubleshooting."""
+        if not isinstance(posts_res, dict):
+            return {"type": type(posts_res).__name__}
+        summary = {
+            "keys": list(posts_res.keys()),
+            "status_code": posts_res.get("status_code"),
+            "status_msg": posts_res.get("status_msg"),
+            "message": posts_res.get("message"),
+            "data_type": type(posts_res.get("data")).__name__,
+        }
+        extra = posts_res.get("extra")
+        if isinstance(extra, dict):
+            summary["extra"] = {
+                "logid": extra.get("logid"),
+                "now": extra.get("now"),
+                "fatal_item_ids": extra.get("fatal_item_ids"),
+            }
+        return summary
 
     async def get_specified_awemes(self):
         """Get the information and comments of the specified post from URLs or IDs"""
@@ -262,7 +304,12 @@ class DouYinCrawler(AbstractCrawler):
             task = asyncio.create_task(self.get_comments(aweme_id, semaphore), name=aweme_id)
             task_list.append(task)
         if len(task_list) > 0:
-            await asyncio.wait(task_list)
+            results = await asyncio.gather(*task_list, return_exceptions=True)
+            for aweme_id, result in zip(aweme_list, results):
+                if isinstance(result, Exception):
+                    utils.logger.error(
+                        f"[DouYinCrawler.batch_get_note_comments] aweme_id: {aweme_id} comment task failed: {result}"
+                    )
 
     async def get_comments(self, aweme_id: str, semaphore: asyncio.Semaphore) -> None:
         async with semaphore:
@@ -283,6 +330,8 @@ class DouYinCrawler(AbstractCrawler):
                 utils.logger.info(f"[DouYinCrawler.get_comments] aweme_id: {aweme_id} comments have all been obtained and filtered ...")
             except DataFetchError as e:
                 utils.logger.error(f"[DouYinCrawler.get_comments] aweme_id: {aweme_id} get comments failed, error: {e}")
+            except Exception as e:
+                utils.logger.exception(f"[DouYinCrawler.get_comments] aweme_id: {aweme_id} unexpected error: {e}")
 
     async def get_creators_and_videos(self) -> None:
         """

@@ -20,7 +20,6 @@
 
 import asyncio
 import functools
-import sys
 from typing import Optional
 
 from playwright.async_api import BrowserContext, Page
@@ -158,7 +157,7 @@ class XiaoHongShuLogin(AbstractLogin):
             await self.check_login_state(no_logged_in_session)
         except RetryError:
             utils.logger.info("[XiaoHongShuLogin.login_by_mobile] Login xiaohongshu failed by mobile login method ...")
-            sys.exit()
+            raise RuntimeError("Login xiaohongshu failed by mobile login method")
 
         wait_redirect_seconds = 5
         utils.logger.info(f"[XiaoHongShuLogin.login_by_mobile] Login successful then wait for {wait_redirect_seconds} seconds redirect ...")
@@ -167,6 +166,8 @@ class XiaoHongShuLogin(AbstractLogin):
     async def login_by_qrcode(self):
         """login xiaohongshu website and keep webdriver login state"""
         utils.logger.info("[XiaoHongShuLogin.login_by_qrcode] Begin login xiaohongshu by qrcode ...")
+        no_logged_in_session = await self.get_web_session()
+
         # login_selector = "div.login-container > div.left > div.qrcode > img"
         qrcode_img_selector = "xpath=//img[@class='qrcode-img']"
         # find login qrcode
@@ -179,18 +180,27 @@ class XiaoHongShuLogin(AbstractLogin):
             # if this website does not automatically popup login dialog box, we will manual click login button
             await asyncio.sleep(0.5)
             login_button_ele = self.context_page.locator("xpath=//*[@id='app']/div[1]/div[2]/div[1]/ul/div[1]/button")
-            await login_button_ele.click()
+            try:
+                await login_button_ele.click(timeout=5000)
+            except Exception as e:
+                utils.logger.info(
+                    f"[XiaoHongShuLogin.login_by_qrcode] login button is not clickable, "
+                    f"maybe already logged in or page layout changed: {e}"
+                )
+                await self.wait_for_manual_login(no_logged_in_session="")
+                return
+
             base64_qrcode_img = await utils.find_login_qrcode(
                 self.context_page,
                 selector=qrcode_img_selector
             )
             if not base64_qrcode_img:
-                sys.exit()
-
-        # get not logged session
-        current_cookie = await self.browser_context.cookies()
-        _, cookie_dict = utils.convert_cookies(current_cookie)
-        no_logged_in_session = cookie_dict.get("web_session")
+                utils.logger.info(
+                    "[XiaoHongShuLogin.login_by_qrcode] qrcode still not found, "
+                    "switching to manual login wait mode ..."
+                )
+                await self.wait_for_manual_login(no_logged_in_session="")
+                return
 
         # show login qrcode
         # fix issue #12
@@ -200,15 +210,27 @@ class XiaoHongShuLogin(AbstractLogin):
         asyncio.get_running_loop().run_in_executor(executor=None, func=partial_show_qrcode)
 
         utils.logger.info(f"[XiaoHongShuLogin.login_by_qrcode] waiting for scan code login, remaining time is 120s")
-        try:
-            await self.check_login_state(no_logged_in_session)
-        except RetryError:
-            utils.logger.info("[XiaoHongShuLogin.login_by_qrcode] Login xiaohongshu failed by qrcode login method ...")
-            sys.exit()
+        await self.wait_for_manual_login(no_logged_in_session=no_logged_in_session or "")
 
         wait_redirect_seconds = 5
         utils.logger.info(f"[XiaoHongShuLogin.login_by_qrcode] Login successful then wait for {wait_redirect_seconds} seconds redirect ...")
         await asyncio.sleep(wait_redirect_seconds)
+
+    async def get_web_session(self) -> str:
+        current_cookie = await self.browser_context.cookies()
+        _, cookie_dict = utils.convert_cookies(current_cookie)
+        return cookie_dict.get("web_session") or ""
+
+    async def wait_for_manual_login(self, no_logged_in_session: str = ""):
+        """Wait until the current browser profile is logged in."""
+        utils.logger.info(
+            "[XiaoHongShuLogin.wait_for_manual_login] Waiting for manual login or existing login state, timeout is 600s ..."
+        )
+        try:
+            await self.check_login_state(no_logged_in_session)
+        except RetryError:
+            utils.logger.info("[XiaoHongShuLogin.wait_for_manual_login] Login xiaohongshu failed ...")
+            raise RuntimeError("Login xiaohongshu failed")
 
     async def login_by_cookies(self):
         """login xiaohongshu website by cookies"""

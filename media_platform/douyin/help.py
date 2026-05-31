@@ -34,7 +34,18 @@ from playwright.async_api import Page
 from model.m_douyin import VideoUrlInfo, CreatorUrlInfo
 from tools.crawler_util import extract_url_params_to_dict
 
-douyin_sign_obj = execjs.compile(open('libs/douyin.js', encoding='utf-8-sig').read())
+
+def load_douyin_sign_source() -> str:
+    """Load signer JS as ASCII-safe source for PyExecJS on Windows codepages."""
+    with open("libs/douyin.js", encoding="utf-8-sig") as f:
+        source = f.read()
+    # PyExecJS writes the whole JS program to a subprocess stdin using the
+    # process preferred encoding. On some Windows machines that is cp1252,
+    # so non-ASCII comments in the signer source crash before Node can run.
+    return source.encode("ascii", errors="ignore").decode("ascii")
+
+
+douyin_sign_obj = execjs.compile(load_douyin_sign_source())
 
 def get_web_id():
     """

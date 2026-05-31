@@ -92,6 +92,12 @@ async def update_ks_video_comment(video_id: str, comment_item: Dict):
     # Old GraphQL API used camelCase field names
     # Support both formats for backward compatibility
     comment_id = comment_item.get("comment_id") or comment_item.get("commentId")
+    parent_comment_id = (
+        comment_item.get("parent_comment_id")
+        or comment_item.get("root_comment_id")
+        or comment_item.get("rootCommentId")
+        or ""
+    )
     save_comment_item = {
         "comment_id": str(comment_id) if comment_id else None,  # Convert to string for storage
         "create_time": comment_item.get("timestamp"),
@@ -104,6 +110,7 @@ async def update_ks_video_comment(video_id: str, comment_item: Dict):
         "avatar": comment_item.get("headurl"),
         # V2: commentCount, Old: subCommentCount
         "sub_comment_count": str(comment_item.get("commentCount") or comment_item.get("subCommentCount", 0)),
+        "parent_comment_id": str(parent_comment_id),
         "last_modify_ts": utils.get_current_timestamp(),
     }
     utils.logger.info(

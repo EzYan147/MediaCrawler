@@ -296,6 +296,9 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
                 # V2 API returns data at top level
                 sub_comment_pcursor = comments_res.get("pcursorV2", "no_more")
                 sub_comments = comments_res.get("subCommentsV2", [])
+                for sub_comment in sub_comments:
+                    sub_comment.setdefault("parent_comment_id", str(root_comment_id))
+                    sub_comment.setdefault("root_comment_id", str(root_comment_id))
 
                 if callback and sub_comments:
                     await callback(photo_id, sub_comments)

@@ -209,6 +209,7 @@ class KuaishouVideoComment(Base):
     content = Column(Text, comment='评论内容')
     create_time = Column(BigInteger, comment='创建时间戳')
     sub_comment_count = Column(Text, comment='子评论数')
+    parent_comment_id = Column(String(255), comment='父评论ID')
 
 class WeiboNote(Base):
     __tablename__ = 'weibo_note'
