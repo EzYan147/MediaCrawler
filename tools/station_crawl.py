@@ -10,9 +10,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import shutil
 import sys
+import threading
 import time
 from collections import Counter, defaultdict, deque
 from datetime import datetime
@@ -52,6 +54,9 @@ PLATFORM_CDP_PORT_OFFSETS = {
 }
 RUNS_DIR = Path("data") / "runs"
 CRAWLER_TYPE = "search"
+SENSITIVE_COMMAND_FLAGS = {"--cookies"}
+STATE_FILE_LOCK = threading.Lock()
+ACTIVE_PROCESSES: Dict[str, Any] = {}
 
 
 def now_iso() -> str:
@@ -78,7 +83,30 @@ def read_json(path: Path, default: Any) -> Any:
 
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path = path.with_name(f"{path.name}.tmp")
+    temp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path.replace(path)
+
+
+def sanitize_command(command: Sequence[str]) -> List[str]:
+    sanitized: List[str] = []
+    redact_next = False
+    for item in command:
+        if redact_next:
+            sanitized.append("<redacted>")
+            redact_next = False
+            continue
+        matched_inline_flag = next(
+            (flag for flag in SENSITIVE_COMMAND_FLAGS if item.startswith(f"{flag}=")),
+            "",
+        )
+        if matched_inline_flag:
+            sanitized.append(f"{matched_inline_flag}=<redacted>")
+            continue
+        sanitized.append(item)
+        if item in SENSITIVE_COMMAND_FLAGS:
+            redact_next = True
+    return sanitized
 
 
 def run_dir(run_id: str) -> Path:
@@ -120,6 +148,7 @@ def init_state(task_dir: Path, args: argparse.Namespace, run_id: str) -> Dict[st
                 "return_code": None,
                 "started_at": "",
                 "finished_at": "",
+                "error_code": "",
                 "last_error": "",
                 "log_path": str(task_dir / "logs" / f"{platform}.log"),
                 "command": [],
@@ -141,6 +170,7 @@ def init_state(task_dir: Path, args: argparse.Namespace, run_id: str) -> Dict[st
             "parallel": effective_parallel(platforms, args.parallel),
             "requested_parallel": args.parallel,
             "platform_inner_concurrency": args.platform_inner_concurrency,
+            "checkpoint_dir": str(task_dir / "checkpoints"),
             "cdp_debug_port_base": args.cdp_debug_port,
             "cdp_debug_ports": {
                 platform: platform_cdp_debug_port(args.cdp_debug_port, platform)
@@ -153,12 +183,16 @@ def init_state(task_dir: Path, args: argparse.Namespace, run_id: str) -> Dict[st
 
 
 def update_platform_state(task_dir: Path, platform: str, **updates: Any) -> None:
+    safe_updates = dict(updates)
+    if "command" in safe_updates:
+        safe_updates["command"] = sanitize_command(safe_updates["command"])
     path = state_path(task_dir)
-    state = read_json(path, {})
-    state.setdefault("platforms", {}).setdefault(platform, {})
-    state["platforms"][platform].update(updates)
-    state["updated_at"] = now_iso()
-    write_json(path, state)
+    with STATE_FILE_LOCK:
+        state = read_json(path, {})
+        state.setdefault("platforms", {}).setdefault(platform, {})
+        state["platforms"][platform].update(safe_updates)
+        state["updated_at"] = now_iso()
+        write_json(path, state)
 
 
 def bool_text(value: bool) -> str:
@@ -218,7 +252,17 @@ def build_crawl_command(args: argparse.Namespace, platform: str, task_dir: Path)
     return command
 
 
-def classify_exit(return_code: int, output_tail: Iterable[str]) -> tuple[str, str]:
+def build_child_env(task_dir: Path) -> Dict[str, str]:
+    checkpoint_path = task_dir / "checkpoints"
+    checkpoint_path.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["MEDIA_CRAWLER_CHECKPOINT_DIR"] = str(checkpoint_path)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def classify_exit_legacy(return_code: int, output_tail: Iterable[str]) -> tuple[str, str]:
     if return_code == 0:
         return "complete", ""
 
@@ -236,6 +280,57 @@ def classify_exit(return_code: int, output_tail: Iterable[str]) -> tuple[str, st
     if any(marker.lower() in tail_text.lower() for marker in blocked_markers):
         return "blocked", tail_text[-1000:]
     return "failed", tail_text[-1000:]
+
+
+def classify_exit(return_code: int, output_tail: Iterable[str]) -> tuple[str, str, str]:
+    if return_code == 0:
+        return "complete", "", ""
+
+    tail_text = "\n".join(output_tail)
+    tail_lower = tail_text.lower()
+    error_message = tail_text[-1000:]
+
+    if "login" in tail_lower and ("timeout" in tail_lower or "qrcode" in tail_lower):
+        return "blocked", "login_failed", error_message
+
+    marker_groups = [
+        (
+            "captcha_required",
+            [
+                "captcha",
+                "\u9a8c\u8bc1\u7801",
+                "\u8bf7\u5b8c\u6210\u5b89\u5168\u9a8c\u8bc1",
+                "\u5b89\u5168\u9a8c\u8bc1",
+            ],
+            "blocked",
+        ),
+        (
+            "risk_controlled",
+            ["\u98ce\u63a7", "risk control", "risk-control", "account risk"],
+            "blocked",
+        ),
+        (
+            "login_failed",
+            [
+                "login failed",
+                "cookie may be invalid",
+                "login state result: false",
+                "not logged",
+                "invalid cookie",
+            ],
+            "blocked",
+        ),
+        (
+            "interface_empty",
+            ["aweme_list:[]", "is empty,none", "is empty, none", "empty result"],
+            "partial",
+        ),
+        ("timeout", ["timeouterror", "timeout"], "failed"),
+    ]
+    for error_code, markers, status in marker_groups:
+        if any(marker.lower() in tail_lower for marker in markers):
+            return status, error_code, error_message
+    return "failed", "crawler_error", error_message
 
 
 async def pipe_platform_output(
@@ -259,6 +354,32 @@ async def pipe_platform_output(
             print(f"[{platform}] {text}")
 
 
+async def terminate_process(process: Any, timeout_seconds: int = 10) -> None:
+    if process.returncode is not None:
+        return
+    process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+
+
+def mark_unfinished_interrupted(task_dir: Path, platforms: Sequence[str]) -> None:
+    state = read_json(state_path(task_dir), {})
+    for platform in platforms:
+        platform_state = state.get("platforms", {}).get(platform, {})
+        if platform_state.get("status") in {"pending", "running"}:
+            update_platform_state(
+                task_dir,
+                platform,
+                status="interrupted",
+                finished_at=now_iso(),
+                error_code="interrupted",
+                last_error="Task was interrupted before this platform completed.",
+            )
+
+
 async def run_platform(args: argparse.Namespace, platform: str, task_dir: Path, semaphore: asyncio.Semaphore) -> int:
     async with semaphore:
         command = build_crawl_command(args, platform, task_dir)
@@ -270,29 +391,63 @@ async def run_platform(args: argparse.Namespace, platform: str, task_dir: Path, 
             started_at=now_iso(),
             command=command,
             log_path=str(log_path),
+            error_code="",
             last_error="",
         )
 
         output_tail: deque[str] = deque(maxlen=200)
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(Path.cwd()),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        assert process.stdout is not None
-        await pipe_platform_output(platform, process.stdout, log_path, output_tail)
-        return_code = await process.wait()
-        status, error = classify_exit(return_code, output_tail)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(Path.cwd()),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=build_child_env(task_dir),
+            )
+        except Exception as exc:
+            update_platform_state(
+                task_dir,
+                platform,
+                status="failed",
+                return_code=None,
+                finished_at=now_iso(),
+                error_code="process_start_failed",
+                last_error=repr(exc),
+            )
+            print(f"[{platform}] failed to start: {exc!r}")
+            return 1
+
+        ACTIVE_PROCESSES[platform] = process
+        try:
+            assert process.stdout is not None
+            await pipe_platform_output(platform, process.stdout, log_path, output_tail)
+            return_code = await process.wait()
+        except asyncio.CancelledError:
+            await terminate_process(process)
+            update_platform_state(
+                task_dir,
+                platform,
+                status="interrupted",
+                return_code=process.returncode,
+                finished_at=now_iso(),
+                error_code="interrupted",
+                last_error="Task was interrupted and the child process was terminated.",
+            )
+            raise
+        finally:
+            ACTIVE_PROCESSES.pop(platform, None)
+
+        status, error_code, error = classify_exit(return_code, output_tail)
         update_platform_state(
             task_dir,
             platform,
             status=status,
             return_code=return_code,
             finished_at=now_iso(),
+            error_code=error_code,
             last_error=error,
         )
-        print(f"[{platform}] exited with code {return_code}, status={status}")
+        print(f"[{platform}] exited with code {return_code}, status={status}, error_code={error_code or '-'}")
         return return_code
 
 
@@ -306,9 +461,18 @@ async def run_task(args: argparse.Namespace) -> int:
         init_state(task_dir, args, run_id)
 
     semaphore = asyncio.Semaphore(effective_parallel(args.platforms, args.parallel))
-    results = await asyncio.gather(
-        *(run_platform(args, platform, task_dir, semaphore) for platform in args.platforms)
-    )
+    tasks = [
+        asyncio.create_task(run_platform(args, platform, task_dir, semaphore), name=f"station-crawl-{platform}")
+        for platform in args.platforms
+    ]
+    try:
+        results = await asyncio.gather(*tasks)
+    except asyncio.CancelledError:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        mark_unfinished_interrupted(task_dir, args.platforms)
+        raise
     if args.export:
         snapshot_path = create_snapshot(task_dir, args.snapshot_name)
         export_from_input(task_dir, snapshot_path, args.station, args.platforms, args.date)
@@ -371,6 +535,17 @@ def inspect_data_activity(base_dir: Path, platforms: Sequence[str], watch_second
     return after
 
 
+def runtime_seconds(started_at: str, finished_at: str = "") -> Optional[int]:
+    if not started_at:
+        return None
+    try:
+        start = datetime.fromisoformat(started_at)
+        end = datetime.fromisoformat(finished_at) if finished_at else datetime.now()
+    except ValueError:
+        return None
+    return max(0, int((end - start).total_seconds()))
+
+
 def status_command(args: argparse.Namespace) -> int:
     task_dir = run_dir(args.run_id)
     state = read_json(state_path(task_dir), {})
@@ -394,17 +569,94 @@ def status_command(args: argparse.Namespace) -> int:
         platform_state = state.get("platforms", {}).get(platform, {})
         comments = activity[platform]["comments"]
         active = "yes" if activity[platform]["comments_active"] else "no"
+        runtime = runtime_seconds(platform_state.get("started_at", ""), platform_state.get("finished_at", ""))
+        runtime_text = f"{runtime}s" if runtime is not None else ""
         print(
             f"{platform}({PLATFORM_NAMES[platform]}): "
             f"status={platform_state.get('status', 'unknown')}, "
+            f"error_code={platform_state.get('error_code', '') or '-'}, "
+            f"return_code={platform_state.get('return_code', '')}, "
             f"comment_lines={comments.get('lines', 0)}, "
             f"delta_lines={activity[platform]['comments_delta_lines']}, "
             f"active={active}, "
+            f"runtime={runtime_text}, "
             f"last_write={comments.get('last_write_time', '')}"
         )
+        if platform_state.get("log_path"):
+            print(f"  log: {platform_state['log_path']}")
         if platform_state.get("last_error"):
             print(f"  last_error: {platform_state['last_error'][:300]}")
     return 0
+
+
+def copy_jsonl_for_snapshot(source: Path, target: Path) -> Dict[str, Any]:
+    stats = {
+        "relative_path": "",
+        "source_bytes": source.stat().st_size,
+        "copied_bytes": 0,
+        "source_lines": 0,
+        "copied_lines": 0,
+        "dropped_invalid_lines": 0,
+        "copied_as": "validated_jsonl",
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("r", encoding="utf-8", errors="replace") as src, target.open("w", encoding="utf-8") as dst:
+        for line in src:
+            stats["source_lines"] += 1
+            clean_line = line.rstrip("\r\n")
+            if not clean_line.strip():
+                continue
+            try:
+                json.loads(clean_line)
+            except json.JSONDecodeError:
+                stats["dropped_invalid_lines"] += 1
+                continue
+            dst.write(clean_line + "\n")
+            stats["copied_lines"] += 1
+    stats["copied_bytes"] = target.stat().st_size if target.exists() else 0
+    return stats
+
+
+def copy_file_for_snapshot(source: Path, target: Path) -> Dict[str, Any]:
+    if source.suffix == ".jsonl":
+        return copy_jsonl_for_snapshot(source, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    return {
+        "relative_path": "",
+        "source_bytes": source.stat().st_size,
+        "copied_bytes": target.stat().st_size,
+        "source_lines": None,
+        "copied_lines": None,
+        "dropped_invalid_lines": 0,
+        "copied_as": "raw_file",
+    }
+
+
+def copy_tree_for_snapshot(source: Path, target: Path) -> Dict[str, Any]:
+    manifest = {
+        "source_raw_dir": str(source),
+        "snapshot_raw_dir": str(target),
+        "files": [],
+        "skipped_files": [],
+    }
+    if not source.exists():
+        return manifest
+
+    for path in sorted(source.rglob("*")):
+        relative_path = path.relative_to(source)
+        destination = target / relative_path
+        if path.is_dir():
+            destination.mkdir(parents=True, exist_ok=True)
+            continue
+        try:
+            file_stats = copy_file_for_snapshot(path, destination)
+        except FileNotFoundError:
+            manifest["skipped_files"].append(str(relative_path).replace("\\", "/"))
+            continue
+        file_stats["relative_path"] = str(relative_path).replace("\\", "/")
+        manifest["files"].append(file_stats)
+    return manifest
 
 
 def create_snapshot(task_dir: Path, snapshot_name: str = "") -> Path:
@@ -412,11 +664,18 @@ def create_snapshot(task_dir: Path, snapshot_name: str = "") -> Path:
     target = snapshots_dir(task_dir) / snapshot_name
     target.mkdir(parents=True, exist_ok=True)
     source = raw_dir(task_dir)
-    if source.exists():
-        shutil.copytree(source, target / "raw", dirs_exist_ok=True)
+    snapshot_manifest = {
+        "created_at": now_iso(),
+        "task_dir": str(task_dir),
+        "snapshot_dir": str(target),
+        "metadata_files": [],
+    }
+    snapshot_manifest.update(copy_tree_for_snapshot(source, target / "raw"))
     for metadata in (state_path(task_dir), config_path(task_dir)):
         if metadata.exists():
             shutil.copy2(metadata, target / metadata.name)
+            snapshot_manifest["metadata_files"].append(metadata.name)
+    write_json(target / "snapshot_manifest.json", snapshot_manifest)
     return target
 
 
@@ -641,7 +900,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "run":
-        return asyncio.run(run_task(args))
+        try:
+            return asyncio.run(run_task(args))
+        except KeyboardInterrupt:
+            print("Interrupted.")
+            return 130
     if args.command == "status":
         return status_command(args)
     if args.command == "snapshot":

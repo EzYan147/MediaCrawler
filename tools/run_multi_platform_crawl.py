@@ -21,6 +21,7 @@ PLATFORM_CDP_PORT_OFFSETS = {
     "ks": 2,
     "wb": 3,
 }
+SENSITIVE_COMMAND_FLAGS = {"--cookies"}
 
 
 if sys.stdout and hasattr(sys.stdout, "buffer"):
@@ -80,6 +81,27 @@ def build_crawl_command(args: argparse.Namespace, platform: str) -> List[str]:
     return command
 
 
+def sanitize_command(command: Sequence[str]) -> List[str]:
+    sanitized: List[str] = []
+    redact_next = False
+    for item in command:
+        if redact_next:
+            sanitized.append("<redacted>")
+            redact_next = False
+            continue
+        matched_inline_flag = next(
+            (flag for flag in SENSITIVE_COMMAND_FLAGS if item.startswith(f"{flag}=")),
+            "",
+        )
+        if matched_inline_flag:
+            sanitized.append(f"{matched_inline_flag}=<redacted>")
+            continue
+        sanitized.append(item)
+        if item in SENSITIVE_COMMAND_FLAGS:
+            redact_next = True
+    return sanitized
+
+
 async def _pipe_output(platform: str, stream: asyncio.StreamReader) -> None:
     while True:
         line = await stream.readline()
@@ -93,7 +115,7 @@ async def _pipe_output(platform: str, stream: asyncio.StreamReader) -> None:
 async def run_platform(args: argparse.Namespace, platform: str, semaphore: asyncio.Semaphore) -> int:
     async with semaphore:
         command = build_crawl_command(args, platform)
-        print(f"[{platform}] starting: {' '.join(command)}")
+        print(f"[{platform}] starting: {' '.join(sanitize_command(command))}")
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=str(Path.cwd()),

@@ -262,6 +262,72 @@ async def test_station_crawl_run_starts_four_platforms_concurrently(tmp_path, mo
     assert max_active == 4
 
 
+def test_station_crawl_sanitizes_sensitive_command_values():
+    command = [
+        "python",
+        "main.py",
+        "--cookies",
+        "session=secret",
+        "--platform",
+        "xhs",
+        "--cookies=token=secret2",
+    ]
+
+    sanitized = station_crawl.sanitize_command(command)
+
+    assert "session=secret" not in sanitized
+    assert "--cookies=<redacted>" in sanitized
+    assert sanitized[sanitized.index("--cookies") + 1] == "<redacted>"
+
+
+def test_station_crawl_classifies_blocked_and_partial_failures():
+    status, error_code, _ = station_crawl.classify_exit(
+        1,
+        ["WeiboLogin.login_by_qrcode Timeout 30000ms exceeded"],
+    )
+    assert status == "blocked"
+    assert error_code == "login_failed"
+
+    status, error_code, _ = station_crawl.classify_exit(
+        1,
+        ["search douyin keyword: station, page: 1 is empty,None", "aweme_list:[]"],
+    )
+    assert status == "partial"
+    assert error_code == "interface_empty"
+
+
+def test_station_crawl_child_env_isolates_checkpoint_dir(tmp_path):
+    env = station_crawl.build_child_env(tmp_path)
+
+    assert env["MEDIA_CRAWLER_CHECKPOINT_DIR"] == str(tmp_path / "checkpoints")
+    assert (tmp_path / "checkpoints").exists()
+    assert env["PYTHONUTF8"] == "1"
+    assert env["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_station_crawl_snapshot_skips_partial_jsonl_line(tmp_path):
+    task_dir = tmp_path / "run"
+    jsonl_path = task_dir / "raw" / "xhs" / "jsonl" / "search_comments_2026-05-29.jsonl"
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    jsonl_path.write_text(
+        json.dumps({"comment_id": "comment-1", "content": "ok"}, ensure_ascii=False)
+        + "\n"
+        + '{"comment_id": "partial"',
+        encoding="utf-8",
+    )
+    station_crawl.write_json(task_dir / "state.json", {"platforms": {"xhs": {"status": "running"}}})
+    station_crawl.write_json(task_dir / "run_config.json", {"run_id": "run"})
+
+    snapshot_path = station_crawl.create_snapshot(task_dir, "snapshot")
+    copied = snapshot_path / "raw" / "xhs" / "jsonl" / "search_comments_2026-05-29.jsonl"
+    manifest = json.loads((snapshot_path / "snapshot_manifest.json").read_text(encoding="utf-8"))
+
+    copied_lines = copied.read_text(encoding="utf-8").splitlines()
+    assert len(copied_lines) == 1
+    assert json.loads(copied_lines[0])["comment_id"] == "comment-1"
+    assert manifest["files"][0]["dropped_invalid_lines"] == 1
+
+
 def test_normalize_dataset_reads_full_platform_directory_alias(tmp_path):
     data_dir = tmp_path / "data"
     write_jsonl(

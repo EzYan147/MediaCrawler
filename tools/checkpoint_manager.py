@@ -5,7 +5,7 @@ from tools import utils
 
 class CheckpointManager:
     def __init__(self, checkpoint_dir="data/checkpoints"):
-        self.checkpoint_dir = checkpoint_dir
+        self.checkpoint_dir = os.environ.get("MEDIA_CRAWLER_CHECKPOINT_DIR", checkpoint_dir)
         if not os.path.exists(self.checkpoint_dir):
             os.makedirs(self.checkpoint_dir)
             
